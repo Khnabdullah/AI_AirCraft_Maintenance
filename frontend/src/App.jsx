@@ -1,8 +1,138 @@
-import { useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useState } from 'react';
 import { getMaintenanceRecommendation, healthCheck, uploadAnalyticsFile } from './api/client';
 import PanelCard from './components/PanelCard';
+import OverviewPage from './pages/OverviewPage';
+
+const FALLBACK_DECISION_MESSAGE =
+  'Maintenance recommendation warning or error occurred — check backend logs or retry.';
+
+function extractText(val) {
+  if (val == null) return '';
+  if (typeof val === 'string') return val.trim();
+  if (typeof val === 'number' || typeof val === 'boolean') return String(val);
+  if (Array.isArray(val)) return val.map(extractText).filter(Boolean).join(', ');
+  if (typeof val === 'object') {
+    const candidate =
+      val.message ||
+      val.detail ||
+      val.reason ||
+      val.error ||
+      val.ui_statement ||
+      val.summary ||
+      val.description;
+    if (candidate) return extractText(candidate);
+    const entries = Object.entries(val).filter(([, v]) => v !== null && v !== undefined && v !== '');
+    return entries.length > 0 ? JSON.stringify(val) : '';
+  }
+  return '';
+}
+
+function normalizeFlightDecision(rawDecision, safeForNextFlight, summaryError) {
+  if (summaryError) {
+    return {
+      canFlyNow: false,
+      title: 'RECOMMENDATION ERROR',
+      subtitle: '',
+      statement: extractText(summaryError) || FALLBACK_DECISION_MESSAGE,
+      rationale: '',
+    };
+  }
+
+  if (rawDecision === undefined || rawDecision === null) {
+    if (typeof safeForNextFlight === 'boolean') {
+      return {
+        canFlyNow: safeForNextFlight,
+        title: safeForNextFlight ? 'SAFE FOR NEXT FLIGHT' : 'GROUND AIRCRAFT',
+        subtitle: '',
+        statement: safeForNextFlight
+          ? 'Aircraft cleared for next flight.'
+          : FALLBACK_DECISION_MESSAGE,
+        rationale: '',
+      };
+    }
+    return null;
+  }
+
+  if (typeof rawDecision === 'string') {
+    const canFlyNow = typeof safeForNextFlight === 'boolean' ? safeForNextFlight : false;
+    return {
+      canFlyNow,
+      title: canFlyNow ? 'SAFE FOR NEXT FLIGHT' : 'GROUND AIRCRAFT',
+      subtitle: '',
+      statement: rawDecision.trim() || FALLBACK_DECISION_MESSAGE,
+      rationale: '',
+    };
+  }
+
+  if (typeof rawDecision === 'object') {
+    if (Object.keys(rawDecision).length === 0 && typeof safeForNextFlight !== 'boolean') {
+      return null;
+    }
+    const canFlyNow =
+      typeof rawDecision.can_fly_now === 'boolean'
+        ? rawDecision.can_fly_now
+        : typeof safeForNextFlight === 'boolean'
+          ? safeForNextFlight
+          : false;
+    const rawTitle =
+      rawDecision.decision ||
+      rawDecision.status ||
+      rawDecision.title ||
+      (canFlyNow ? 'SAFE FOR NEXT FLIGHT' : 'GROUND AIRCRAFT');
+    const subtitle = extractText(
+      rawDecision.required_before_next_flight || rawDecision.action_required || rawDecision.requirement
+    );
+    const statement =
+      extractText(
+        rawDecision.ui_statement ||
+          rawDecision.message ||
+          rawDecision.detail ||
+          rawDecision.reason ||
+          rawDecision.summary ||
+          rawDecision.error ||
+          rawDecision
+      ) || FALLBACK_DECISION_MESSAGE;
+    const rationale = extractText(rawDecision.decision_rationale || rawDecision.rationale);
+
+    return {
+      canFlyNow,
+      title: String(rawTitle).replace(/_/g, ' ').trim(),
+      subtitle,
+      statement,
+      rationale,
+    };
+  }
+
+  return null;
+}
+
+function normalizeConfidence(rawConfidence) {
+  if (!rawConfidence) return { display: 'N/A', pct: 0, rationale: '', missing: [] };
+  if (typeof rawConfidence === 'string') {
+    const upper = rawConfidence.trim().toUpperCase();
+    const pct = upper === 'HIGH' ? 90 : upper === 'MEDIUM' ? 65 : upper === 'LOW' ? 35 : 0;
+    return { display: rawConfidence.trim(), pct, rationale: '', missing: [] };
+  }
+  if (typeof rawConfidence === 'number') {
+    const pct = rawConfidence <= 1 ? Math.round(rawConfidence * 100) : Math.round(rawConfidence);
+    return { display: `${pct}%`, pct, rationale: '', missing: [] };
+  }
+  const score = rawConfidence.score;
+  const pct = typeof score === 'number' ? Math.round(score <= 1 ? score * 100 : score) : 0;
+  return {
+    display: typeof score === 'number' ? `${pct}%` : extractText(rawConfidence.level || rawConfidence) || 'N/A',
+    pct,
+    rationale: extractText(rawConfidence.rationale),
+    missing: Array.isArray(rawConfidence.missing_information) ? rawConfidence.missing_information : [],
+  };
+}
+
+function normalizeRoute(pathname) {
+  return pathname === '/workspace' ? '/workspace' : '/';
+}
 
 function App() {
+  const [route, setRoute] = useState(() => normalizeRoute(window.location.pathname));
   const [excelFile, setExcelFile] = useState(null);
   const [manualFile, setManualFile] = useState(null);
   const [status, setStatus] = useState('Checking backend connection...');
@@ -11,6 +141,23 @@ function App() {
   const [analyticsResult, setAnalyticsResult] = useState(null);
   const [recommendation, setRecommendation] = useState(null);
   const [error, setError] = useState('');
+
+  useEffect(() => {
+    const handlePopState = () => {
+      setRoute(normalizeRoute(window.location.pathname));
+    };
+    window.addEventListener('popstate', handlePopState);
+    return () => window.removeEventListener('popstate', handlePopState);
+  }, []);
+
+  const navigate = useCallback((targetPath) => {
+    const nextRoute = normalizeRoute(targetPath);
+    if (window.location.pathname !== nextRoute) {
+      window.history.pushState({}, '', nextRoute);
+    }
+    setRoute(nextRoute);
+    window.scrollTo({ top: 0, behavior: 'smooth' });
+  }, []);
 
   useEffect(() => {
     const pingBackend = async () => {
@@ -160,7 +307,6 @@ function App() {
     ];
   }, [analyticsResult, currentRecord, historicalAnalysis.length]);
 
-  // Engine gauge data
   const engineGauges = useMemo(() => {
     if (!currentRecord) return [];
     return [
@@ -176,24 +322,21 @@ function App() {
   }, [currentRecord]);
 
   const recommendationSummary = recommendation?.report || null;
-
-  const workflowSteps = [
-    {
-      number: '1',
-      title: 'Flight intake',
-      description: 'Upload the landed-flight telemetry export for review.',
-    },
-    {
-      number: '2',
-      title: 'Condition review',
-      description: 'Compare the current signals with recent historical behavior.',
-    },
-    {
-      number: '3',
-      title: 'Action guidance',
-      description: 'Receive AI-backed maintenance direction grounded in the manual.',
-    },
-  ];
+  const flightDecisionBanner = useMemo(
+    () =>
+      recommendationSummary
+        ? normalizeFlightDecision(
+            recommendationSummary.final_flight_decision,
+            recommendationSummary.safe_for_next_flight,
+            recommendationSummary.error || recommendationSummary.detail
+          )
+        : null,
+    [recommendationSummary]
+  );
+  const confidenceInfo = useMemo(
+    () => normalizeConfidence(recommendationSummary?.confidence),
+    [recommendationSummary]
+  );
 
   const getGaugeLevel = (value, warn, max) => {
     const pct = (value / max) * 100;
@@ -211,526 +354,547 @@ function App() {
     }
   };
 
-  const getHealthBadgeClass = (status) => {
-    switch (status?.toUpperCase()) {
-      case 'MONITOR': return 'monitor';
-      case 'OK':
-      case 'NORMAL': return 'ok';
-      case 'CRITICAL':
-      case 'ALERT': return 'critical';
-      default: return 'monitor';
-    }
+  const getHealthBadgeClass = (statusValue) => {
+    const upper = statusValue?.toUpperCase() || '';
+    if (upper.includes('CRITICAL') || upper.includes('ALERT')) return 'critical';
+    if (upper.includes('OK') || upper.includes('NORMAL')) return 'ok';
+    return 'monitor';
   };
 
   const getRiskBadgeClass = (level) => {
-    switch (level?.toUpperCase()) {
-      case 'LOW': return 'risk-low';
-      case 'MEDIUM': return 'risk-medium';
-      case 'HIGH': return 'risk-high';
-      default: return 'risk-medium';
-    }
+    const upper = level?.toUpperCase() || '';
+    if (upper.includes('HIGH') || upper.includes('CRITICAL')) return 'risk-high';
+    if (upper.includes('LOW')) return 'risk-low';
+    return 'risk-medium';
   };
+
+  const isOffline = status.toLowerCase().includes('offline');
 
   return (
     <div className="app-shell">
+      {/* ─── Pill-Style Navigation Header (ref_image_1 & ref_image_2) ─── */}
       <header className="topbar">
-        <div className="topbar-glow" aria-hidden="true" />
-        <div className="hero-copy">
-          <p className="eyebrow">
-            <span className="eyebrow-line" />
-            Post-landing operational intelligence
-            <span className="eyebrow-line" />
-          </p>
-          <h1>
-            <span className="logo-mark" aria-hidden="true">
-              <svg viewBox="0 0 36 36" width="36" height="36">
-                <circle cx="18" cy="18" r="17" fill="none" stroke="url(#logoGrad)" strokeWidth="1.5" opacity="0.5" />
-                <circle cx="18" cy="18" r="12" fill="none" stroke="url(#logoGrad)" strokeWidth="0.8" opacity="0.3" />
-                <defs>
-                  <linearGradient id="logoGrad" x1="0" y1="0" x2="36" y2="36">
-                    <stop offset="0%" stopColor="#22d3ee" />
-                    <stop offset="100%" stopColor="#a78bfa" />
-                  </linearGradient>
-                </defs>
-                <text x="18" y="22" textAnchor="middle" fontSize="16" fill="url(#logoGrad)">✈</text>
-              </svg>
-            </span>
-            <span className="title-text">
-              <span className="title-aero">Aero</span>
-              <span className="title-care">Care</span>
-            </span>
-            <span className="title-divider" />
-            <span className="title-suffix">Maintenance</span>
-          </h1>
-          <p className="hero-subtitle">
-            From touchdown to action — every flight is reviewed with clarity and precision.
-          </p>
-          <div className="hero-tags">
-            <span className="hero-tag">AI-Powered</span>
-            <span className="hero-tag">Real-time Analytics</span>
-            <span className="hero-tag">Manual-Grounded</span>
+        <a
+          href="/"
+          className="brand-block"
+          onClick={(event) => {
+            event.preventDefault();
+            navigate('/');
+          }}
+        >
+          <div className="logo-mark" aria-hidden="true">
+            <svg viewBox="0 0 36 36" width="32" height="32">
+              <circle cx="18" cy="18" r="16" fill="#e0f2fe" stroke="#0284c7" strokeWidth="1.5" />
+              <path d="M18 8 L21.5 16.5 L29 19.5 L21.5 21.5 L19.5 28 L18 24.5 L16.5 28 L14.5 21.5 L7 19.5 L14.5 16.5 Z" fill="#041b4d" />
+            </svg>
           </div>
-        </div>
-        <div className="status-pill">
+          <div className="brand-copy">
+            <span className="title-aero">Aero</span>
+            <span className="title-care">Care</span>
+          </div>
+        </a>
+
+        <nav className="pill-nav" aria-label="Primary navigation">
+          <a
+            href="/"
+            className={`pill-nav-link ${route === '/' ? 'is-active' : ''}`}
+            aria-current={route === '/' ? 'page' : undefined}
+            onClick={(event) => {
+              event.preventDefault();
+              navigate('/');
+            }}
+          >
+            Overview
+          </a>
+          <a
+            href="/workspace"
+            className={`pill-nav-link ${route === '/workspace' ? 'is-active' : ''}`}
+            aria-current={route === '/workspace' ? 'page' : undefined}
+            onClick={(event) => {
+              event.preventDefault();
+              navigate('/workspace');
+            }}
+          >
+            Maintenance Workspace
+          </a>
+        </nav>
+
+        <div className={`status-pill ${isOffline ? 'is-offline' : 'is-online'}`}>
           <span className="status-dot" />
-          {status}
+          <span>{status}</span>
         </div>
       </header>
 
-      <section className="workflow-strip" aria-label="Dashboard workflow">
-        {workflowSteps.map((step) => (
-          <div key={step.title} className="workflow-step">
-            <div className="step-number">{step.number}</div>
-            <h4>{step.title}</h4>
-            <p>{step.description}</p>
-          </div>
-        ))}
-      </section>
-
-      <section className="flight-track-card">
-        <div className="track-copy">
-          <p className="eyebrow">Live flight monitoring</p>
-          <h3>{analyticsResult ? `Flight ${analyticsResult.aircraft_id} has landed and is being assessed.` : 'A landed flight is ready for assessment.'}</h3>
-          <p>The telemetry loop is visualized here so the transition from landing to maintenance review feels immediate and operational.</p>
-        </div>
-        <div className="track-visual" aria-hidden="true">
-          <svg viewBox="0 0 340 120" role="presentation">
-            <defs>
-              <linearGradient id="trackGradient" x1="0%" y1="0%" x2="100%" y2="0%">
-                <stop offset="0%" stopColor="#38bdf8" stopOpacity="0.3" />
-                <stop offset="50%" stopColor="#2dd4bf" stopOpacity="0.7" />
-                <stop offset="100%" stopColor="#34d399" stopOpacity="0.3" />
-              </linearGradient>
-            </defs>
-
-            {/* Flight path arc */}
-            <path d="M24 82 C70 20, 130 20, 170 55 S250 108, 316 32" className="track-arc" />
-
-            {/* Departure node */}
-            <circle cx="24" cy="82" r="5" className="track-node departure" />
-            {/* En route node */}
-            <circle cx="170" cy="55" r="5" className="track-node active" />
-            {/* Landing node */}
-            <circle cx="316" cy="32" r="5" className="track-node landing" />
-
-            {/* Proper airplane shape */}
-            <g className="plane-group">
-              {/* Fuselage */}
-              <ellipse cx="60" cy="62" rx="24" ry="5" className="plane-body" />
-              {/* Nose */}
-              <path d="M84 62 Q92 62 88 60 Q84 58 84 62 Z" className="plane-body" />
-              {/* Main wing */}
-              <path d="M54 62 L44 46 L48 46 L64 60 Z" className="plane-wing" />
-              <path d="M54 62 L44 78 L48 78 L64 64 Z" className="plane-wing" />
-              {/* Tail fin */}
-              <path d="M36 62 L30 50 L34 50 L38 60 Z" className="plane-tail" />
-              <path d="M36 62 L32 56 L36 56 Z" className="plane-accent" />
-              {/* Tail horizontal */}
-              <path d="M36 62 L30 68 L34 68 L38 64 Z" className="plane-tail" />
-              {/* Windows */}
-              <circle cx="68" cy="61" r="1.2" className="plane-window" />
-              <circle cx="64" cy="61" r="1.2" className="plane-window" />
-              <circle cx="60" cy="61" r="1.2" className="plane-window" />
-              <circle cx="56" cy="61" r="1.2" className="plane-window" />
-              {/* Engine glow */}
-              <line x1="33" y1="62" x2="26" y2="62" className="plane-engine-glow" />
-            </g>
-          </svg>
-          <div className="track-labels">
-            <span>Departure</span>
-            <span>En route</span>
-            <span>Landing</span>
-          </div>
-        </div>
-      </section>
-
-      <div className="dashboard-grid">
-        <aside className="sidebar">
-          <PanelCard title="Flight Data Upload" subtitle="Upload the landed-flight telemetry export and begin the engineering review.">
-            <form onSubmit={handleSubmit} className="upload-form">
-              <label className="file-field">
-                <span>Engineering Excel (.xlsx)</span>
-                <input
-                  type="file"
-                  accept=".xlsx,.xls"
-                  onChange={(event) => setExcelFile(event.target.files?.[0] || null)}
-                />
-              </label>
-
-              <p className="helper-text compact">
-                This stage compares the latest landed-flight telemetry with the historical baseline to reveal the current aircraft condition.
-              </p>
-
-              <button type="submit" className="primary-btn" disabled={isLoading}>
-                {isLoading && loadingPhase === 'analytics' ? 'Analyzing telemetry...' : 'Generate Engineering Analytics'}
-              </button>
-            </form>
-          </PanelCard>
-
-          <PanelCard
-            title="Maintenance Guidance"
-            subtitle="Use the analytics output and the aviation manual for action guidance."
-            accent="ai"
-          >
-            <label className="file-field">
-              <span>Maintenance PDF (.pdf)</span>
-              <input
-                type="file"
-                accept=".pdf"
-                onChange={(event) => setManualFile(event.target.files?.[0] || null)}
-              />
-            </label>
-
-            <p className="helper-text compact">
-              {manualFile ? `Manual loaded: ${manualFile.name}` : 'The PDF is used to enrich the AI recommendation with manual-specific guidance.'}
-            </p>
-
-            <button className="primary-btn wide ai-btn" onClick={handleRecommendation} disabled={isLoading || !analyticsResult}>
-              {isLoading && loadingPhase === 'ai' ? '✨ AI is analyzing...' : '✨ Generate AI Recommendation'}
+      {route === '/' ? (
+        <OverviewPage
+          onNavigate={navigate}
+          status={status}
+          isOffline={isOffline}
+          analyticsReady={Boolean(analyticsResult)}
+        />
+      ) : (
+        <div className="workspace-page">
+          <div className="workspace-banner">
+            <div>
+              <span className="hero-kicker dark">MAINTENANCE WORKSPACE</span>
+              <h2>Post-Landing Telemetry &amp; AI Inspection</h2>
+            </div>
+            <button type="button" className="secondary-cta-btn" onClick={() => navigate('/')}>
+              ← Back to Overview
             </button>
-          </PanelCard>
-        </aside>
-
-        <main className="main-content">
-          {/* Metric cards row */}
-          <div className="metric-row">
-            {metrics.map((metric) => (
-              <div className={`metric-card ${metric.accent}`} key={metric.label}>
-                <span className="metric-icon">{metric.icon}</span>
-                <span className="metric-label">{metric.label}</span>
-                <strong className="metric-value">{metric.value}</strong>
-                <small className="metric-sub">{metric.sub}</small>
-              </div>
-            ))}
           </div>
 
-          {error ? <div className="error-box">⚠ {error}</div> : null}
+          <section className="mission-control-grid">
+            <PanelCard
+              title="1. Flight Data Upload"
+              subtitle="Upload the landed-flight telemetry export and begin engineering review."
+              accent="cyan"
+            >
+              <form onSubmit={handleSubmit} className="upload-form">
+                <label className="file-field">
+                  <span className="field-label">Engineering Excel (.xlsx)</span>
+                  <input
+                    type="file"
+                    accept=".xlsx,.xls"
+                    onChange={(event) => setExcelFile(event.target.files?.[0] || null)}
+                  />
+                  {excelFile ? <span className="file-chip">{excelFile.name}</span> : null}
+                </label>
 
-          <div className="split-view">
-            {/* ─── Engineering Analytics ─── */}
-            <PanelCard title="Engineering Analytics" subtitle="Operational health derived from the uploaded aircraft dataset">
-              {isLoading && loadingPhase === 'analytics' ? (
-                <div className="loading-overlay">
-                  <div className="loading-spinner" />
-                  <span className="loading-text">Processing telemetry data...</span>
-                </div>
-              ) : analyticsResult ? (
-                <div className="analytics-panel">
-                  {/* Aircraft overview header */}
-                  <div className="aircraft-header">
-                    <div className="aircraft-avatar">✈</div>
-                    <div className="aircraft-info">
-                      <h4>{analyticsResult.aircraft_id} — {currentRecord?.Aircraft_Model || 'Unknown'}</h4>
-                      <div className="aircraft-meta">
-                        <span>🔧 {currentRecord?.Engine_Model || 'N/A'}</span>
-                        <span>📍 {currentRecord?.Airport_Code || 'N/A'}</span>
-                        <span>🔄 Cycle {analyticsResult.summary.latest_flight_cycle}</span>
-                      </div>
-                    </div>
-                  </div>
-
-                  {/* Engine Gauges */}
-                  <div className="gauge-grid">
-                    {engineGauges.map((gauge) => {
-                      const pct = Math.min(((gauge.value || 0) / gauge.max) * 100, 100);
-                      const level = getGaugeLevel(gauge.value || 0, gauge.warn, gauge.max);
-                      return (
-                        <div className="gauge-card" key={gauge.label}>
-                          <span className="gauge-label">{gauge.label}</span>
-                          <div className="gauge-value-row">
-                            <span className="gauge-value">{gauge.value?.toLocaleString() || 'N/A'}</span>
-                            <span className="gauge-unit">{gauge.unit}</span>
-                          </div>
-                          <div className="gauge-bar-track">
-                            <div className={`gauge-bar-fill ${level}`} style={{ width: `${pct}%` }} />
-                          </div>
-                        </div>
-                      );
-                    })}
-                  </div>
-
-                  {/* Signal Trends */}
-                  <div className="signal-list">
-                    <h4>
-                      Signal Trends
-                      <span className="signal-count">{historicalAnalysis.length} parameters</span>
-                    </h4>
-                    {/* Header row */}
-                    <div className="signal-row" style={{ color: 'var(--text-dim)', fontSize: '0.72rem', fontWeight: 600, textTransform: 'uppercase', letterSpacing: '0.05em' }}>
-                      <span>Parameter</span>
-                      <span style={{ textAlign: 'right' }}>Current</span>
-                      <span style={{ textAlign: 'right' }}>Change</span>
-                      <span>Trend</span>
-                    </div>
-                    {historicalAnalysis.map((item) => (
-                      <div key={item.column} className="signal-row">
-                        <span className="signal-name">{item.column.replace(/_/g, ' ')}</span>
-                        <span className="signal-value">{item.latest_value.toLocaleString()}</span>
-                        <span className={`signal-change ${item.change_percent >= 0 ? 'positive' : 'negative'}`}>
-                          {item.change_percent > 0 ? '+' : ''}{item.change_percent.toFixed(1)}%
-                        </span>
-                        <span className={`trend-badge ${item.trend_direction.toLowerCase()}`}>
-                          <span className="trend-arrow">{getTrendArrow(item.trend_direction)}</span>
-                          {item.trend_direction}
-                        </span>
-                      </div>
-                    ))}
-                  </div>
-                </div>
-              ) : (
-                <p className="empty-state">
-                  <span className="empty-state-icon">📊</span>
-                  Upload the Excel file and generate engineering analytics to view the aircraft health dashboard.
+                <p className="helper-text compact">
+                  Compares the latest landed-flight telemetry with the historical baseline to reveal current aircraft condition.
                 </p>
-              )}
+
+                <button type="submit" className="primary-btn" disabled={isLoading}>
+                  {isLoading && loadingPhase === 'analytics' ? 'Analyzing telemetry...' : 'Generate Engineering Analytics'}
+                </button>
+              </form>
             </PanelCard>
 
-            {/* ─── AI Maintenance Recommendation ─── */}
             <PanelCard
-              title="AI Maintenance Recommendation"
-              subtitle="Intelligent guidance generated from analytics & maintenance manual"
+              title="2. Maintenance Guidance"
+              subtitle="Use the analytics output and aviation manual for AI action guidance."
               accent="ai"
-              badge={
-                <span className="panel-badge ai-badge">
-                  <span className="ai-sparkle">✨</span>
-                  AI Powered
-                </span>
-              }
             >
-              {isLoading && loadingPhase === 'ai' ? (
-                <div className="loading-overlay">
-                  <div className="loading-spinner" />
-                  <span className="loading-text">AI is analyzing aircraft health...</span>
+              <div className="upload-form">
+                <label className="file-field">
+                  <span className="field-label">Maintenance PDF (.pdf)</span>
+                  <input
+                    type="file"
+                    accept=".pdf"
+                    onChange={(event) => setManualFile(event.target.files?.[0] || null)}
+                  />
+                </label>
+
+                <p className="helper-text compact">
+                  {manualFile ? `Manual loaded: ${manualFile.name}` : 'The PDF enriches the AI recommendation with manual-specific guidance.'}
+                </p>
+
+                <button
+                  className="primary-btn wide ai-btn"
+                  onClick={handleRecommendation}
+                  disabled={isLoading || !analyticsResult}
+                >
+                  {isLoading && loadingPhase === 'ai' ? 'AI is analyzing...' : 'Generate AI Recommendation'}
+                </button>
+              </div>
+            </PanelCard>
+          </section>
+
+          {error ? <div className="error-box" role="alert">⚠ {error}</div> : null}
+
+          {metrics.length > 0 ? (
+            <section className="metric-row" aria-label="Aircraft telemetry summary">
+              {metrics.map((metric) => (
+                <div className={`metric-card ${metric.accent}`} key={metric.label}>
+                  <div className="metric-top">
+                    <span className="metric-label">{metric.label}</span>
+                    <span className="metric-icon">{metric.icon}</span>
+                  </div>
+                  <strong className="metric-value">{metric.value}</strong>
+                  <small className="metric-sub">{metric.sub}</small>
                 </div>
-              ) : recommendationSummary ? (
-                <div className="recommendation-panel">
-                  {/* AI Header */}
-                  <div className="ai-header">
-                    <div className="ai-brain-icon">🧠</div>
-                    <div>
-                      <span className="ai-label">AI Analysis</span>
-                      <div style={{ fontSize: '0.78rem', color: 'var(--text-muted)' }}>
-                        {recommendationSummary.aircraft} · {recommendationSummary.aircraft_model}
-                      </div>
-                    </div>
+              ))}
+            </section>
+          ) : null}
+
+          <main className="main-content">
+            <div className="split-view">
+              {/* ─── Engineering Analytics ─── */}
+              <PanelCard
+                title="Engineering Analytics"
+                subtitle="Operational health derived from the uploaded aircraft dataset"
+                accent="cyan"
+                badge={analyticsResult ? <span className="panel-badge">{historicalAnalysis.length} Signals</span> : null}
+              >
+                {isLoading && loadingPhase === 'analytics' ? (
+                  <div className="loading-overlay">
+                    <div className="loading-spinner" />
+                    <span className="loading-text">Processing telemetry data...</span>
                   </div>
-
-                  {/* Health & Risk Status */}
-                  <div className="status-banner">
-                    <span className={`status-badge ${getHealthBadgeClass(recommendationSummary.health_status)}`}>
-                      <span className="badge-dot" />
-                      {recommendationSummary.health_status}
-                    </span>
-                    <span className={`status-badge ${getRiskBadgeClass(recommendationSummary.risk_level)}`}>
-                      <span className="badge-dot" />
-                      {recommendationSummary.risk_level} RISK
-                    </span>
-                    <span className={`status-badge ${recommendationSummary.safe_for_next_flight ? 'ok' : 'critical'}`}>
-                      <span className="badge-dot" />
-                      {recommendationSummary.safe_for_next_flight ? 'SAFE FOR FLIGHT' : 'GROUND AIRCRAFT'}
-                    </span>
-                  </div>
-
-                  {/* Overall Summary */}
-                  {recommendationSummary.overall_summary && (
-                    <div className="overall-summary">
-                      <p>{recommendationSummary.overall_summary}</p>
-                    </div>
-                  )}
-
-                  {/* Flight Decision */}
-                  {recommendationSummary.final_flight_decision && (
-                    <div className="flight-decision">
-                      <div className="decision-header">
-                        <div className={`decision-icon ${recommendationSummary.final_flight_decision.can_fly_now ? 'fly' : 'ground'}`}>
-                          {recommendationSummary.final_flight_decision.can_fly_now ? '✅' : '🚫'}
-                        </div>
-                        <div>
-                          <div className="decision-title">{recommendationSummary.final_flight_decision.decision?.replace(/_/g, ' ')}</div>
-                          <div className="decision-subtitle">
-                            {recommendationSummary.final_flight_decision.required_before_next_flight}
-                          </div>
+                ) : analyticsResult ? (
+                  <div className="analytics-panel">
+                    <div className="aircraft-header">
+                      <div className="aircraft-avatar">✈</div>
+                      <div className="aircraft-info">
+                        <h4>{analyticsResult.aircraft_id} — {currentRecord?.Aircraft_Model || 'Unknown'}</h4>
+                        <div className="aircraft-meta">
+                          <span>Engine: {currentRecord?.Engine_Model || 'N/A'}</span>
+                          <span>Station: {currentRecord?.Airport_Code || 'N/A'}</span>
+                          <span>Cycle: {analyticsResult.summary.latest_flight_cycle}</span>
                         </div>
                       </div>
-                      <div className="decision-statement">
-                        {recommendationSummary.final_flight_decision.ui_statement}
-                      </div>
-                      {recommendationSummary.final_flight_decision.decision_rationale && (
-                        <div className="decision-rationale">
-                          💡 {recommendationSummary.final_flight_decision.decision_rationale}
-                        </div>
-                      )}
                     </div>
-                  )}
 
-                  {/* Threshold Violations */}
-                  {recommendationSummary.threshold_violations?.length > 0 && (
-                    <div className="violations-section">
-                      <h4>⚠ Threshold Violations</h4>
-                      {recommendationSummary.threshold_violations.map((v, i) => (
-                        <div className="violation-card" key={i}>
-                          <div className="violation-header">
-                            <span className="violation-param">{v.parameter?.replace(/_/g, ' ')}</span>
-                            <span className="violation-severity">{v.severity}</span>
-                          </div>
-                          <div className="violation-values">
-                            <div className="violation-val">
-                              <label>Observed</label>
-                              <span style={{ color: 'var(--red)' }}>{v.observed_value}</span>
+                    <div className="gauge-grid">
+                      {engineGauges.map((gauge) => {
+                        const pct = Math.min(((gauge.value || 0) / gauge.max) * 100, 100);
+                        const level = getGaugeLevel(gauge.value || 0, gauge.warn, gauge.max);
+                        return (
+                          <div className="gauge-card" key={gauge.label}>
+                            <div className="gauge-head">
+                              <span className="gauge-label">{gauge.label}</span>
+                              <span className="gauge-pct">{Math.round(pct)}%</span>
                             </div>
-                            <div className="violation-val">
-                              <label>Threshold</label>
-                              <span>{v.manual_threshold}</span>
+                            <div className="gauge-value-row">
+                              <span className="gauge-value">{gauge.value?.toLocaleString() || 'N/A'}</span>
+                              <span className="gauge-unit">{gauge.unit}</span>
+                            </div>
+                            <div className="gauge-bar-track">
+                              <div className={`gauge-bar-fill ${level}`} style={{ width: `${pct}%` }} />
                             </div>
                           </div>
-                          {v.explanation && <div className="violation-explanation">{v.explanation}</div>}
-                          {v.manual_reference && <span className="manual-ref">📖 {v.manual_reference}</span>}
-                        </div>
-                      ))}
+                        );
+                      })}
                     </div>
-                  )}
 
-                  {/* Root Cause Analysis */}
-                  {recommendationSummary.root_cause && (
-                    <div className="root-cause-card">
-                      <h4>🔍 Root Cause Analysis</h4>
-                      <div className="cause-title">{recommendationSummary.root_cause.most_likely_cause}</div>
-                      <ul className="evidence-list">
-                        {(recommendationSummary.root_cause.supporting_evidence || []).map((e, i) => (
-                          <li key={i}>{e}</li>
-                        ))}
-                      </ul>
-                      {recommendationSummary.root_cause.manual_reference && (
-                        <span className="manual-ref">📖 {recommendationSummary.root_cause.manual_reference}</span>
-                      )}
-                    </div>
-                  )}
-
-                  {/* Maintenance Actions */}
-                  {recommendationSummary.maintenance_actions?.length > 0 && (
-                    <div className="actions-list">
-                      <h4>🔧 Maintenance Actions</h4>
-                      {recommendationSummary.maintenance_actions.map((action, i) => (
-                        <div className="action-item" key={i}>
-                          <div className="action-priority">P{action.priority}</div>
-                          <div className="action-content">
-                            <div className="action-text">{action.action}</div>
-                            <div className="action-reason">{action.reason}</div>
-                            {action.manual_reference && <span className="manual-ref">📖 {action.manual_reference}</span>}
-                          </div>
-                        </div>
-                      ))}
-                    </div>
-                  )}
-
-                  {/* Inspection Checklist */}
-                  {recommendationSummary.inspection_checklist?.length > 0 && (
-                    <div className="checklist-section">
-                      <h4>📋 Inspection Checklist</h4>
-                      {recommendationSummary.inspection_checklist.map((item, i) => (
-                        <div className="checklist-item" key={i}>
-                          <div className="checklist-step">{item.step}</div>
-                          <div className="checklist-content">
-                            <div className="check-title">{item.inspection_item}</div>
-                            <div className="check-criteria">✓ {item.acceptance_criteria}</div>
-                            {item.manual_reference && <span className="manual-ref">📖 {item.manual_reference}</span>}
-                          </div>
-                        </div>
-                      ))}
-                    </div>
-                  )}
-
-                  {/* Confidence & Work Order Row */}
-                  <div className="info-row">
-                    <div className="info-card">
-                      <span className="info-label">AI Confidence</span>
-                      <span className="info-value" style={{ color: 'var(--purple)' }}>
-                        {recommendationSummary.confidence?.score
-                          ? `${(recommendationSummary.confidence.score * 100).toFixed(0)}%`
-                          : 'N/A'}
-                      </span>
-                      <div className="confidence-bar-track">
-                        <div
-                          className="confidence-bar-fill"
-                          style={{ width: `${(recommendationSummary.confidence?.score || 0) * 100}%` }}
-                        />
+                    <div className="signal-list">
+                      <div className="signal-list-header">
+                        <h4>Signal Trends</h4>
+                        <span className="signal-count">{historicalAnalysis.length} parameters</span>
                       </div>
-                      {recommendationSummary.confidence?.rationale && (
-                        <span className="info-sub">{recommendationSummary.confidence.rationale}</span>
-                      )}
-                    </div>
-                    <div className="info-card">
-                      <span className="info-label">Work Order Type</span>
-                      <span className="info-value" style={{ color: 'var(--sky)' }}>
-                        {recommendationSummary.work_order?.work_order_type || 'N/A'}
-                      </span>
-                      <span className="info-sub">
-                        Priority: {recommendationSummary.work_order?.priority || 'N/A'}
-                      </span>
-                      <span className="info-sub">
-                        {recommendationSummary.work_order?.estimated_maintenance_category || ''}
-                      </span>
+                      <div className="signal-row signal-head-row">
+                        <span>Parameter</span>
+                        <span className="num-col">Current</span>
+                        <span className="num-col">Change</span>
+                        <span>Trend</span>
+                      </div>
+                      {historicalAnalysis.map((item) => (
+                        <div key={item.column} className="signal-row">
+                          <span className="signal-name">{item.column.replace(/_/g, ' ')}</span>
+                          <span className="signal-value num-col">{item.latest_value.toLocaleString()}</span>
+                          <span className={`signal-change num-col ${item.change_percent >= 0 ? 'positive' : 'negative'}`}>
+                            {item.change_percent > 0 ? '+' : ''}{item.change_percent.toFixed(1)}%
+                          </span>
+                          <span className={`trend-badge ${item.trend_direction.toLowerCase()}`}>
+                            <span className="trend-arrow">{getTrendArrow(item.trend_direction)}</span>
+                            {item.trend_direction}
+                          </span>
+                        </div>
+                      ))}
                     </div>
                   </div>
+                ) : (
+                  <div className="empty-state">
+                    <span className="empty-state-icon">📊</span>
+                    <p>Upload the Excel file and generate engineering analytics to view the aircraft health dashboard.</p>
+                  </div>
+                )}
+              </PanelCard>
 
-                  {/* Work Order Details */}
-                  {recommendationSummary.work_order && (
-                    <div className="work-order-card">
-                      <h4>📝 Work Order — {recommendationSummary.work_order.title}</h4>
-                      <div className="wo-meta">
-                        <div className="wo-meta-item">
-                          <label>Aircraft</label>
-                          <span>{recommendationSummary.work_order.aircraft_id}</span>
-                        </div>
-                        <div className="wo-meta-item">
-                          <label>Category</label>
-                          <span>{recommendationSummary.work_order.estimated_maintenance_category}</span>
-                        </div>
+              {/* ─── AI Maintenance Recommendation ─── */}
+              <PanelCard
+                title="AI Maintenance Recommendation"
+                subtitle="Intelligent guidance generated from analytics & maintenance manual"
+                accent="ai"
+                badge={<span className="panel-badge ai-badge">AI Powered</span>}
+              >
+                {isLoading && loadingPhase === 'ai' ? (
+                  <div className="loading-overlay">
+                    <div className="loading-spinner" />
+                    <span className="loading-text">AI is analyzing aircraft health...</span>
+                  </div>
+                ) : recommendationSummary ? (
+                  <div className="recommendation-panel">
+                    <div className="ai-header">
+                      <div className="ai-brain-icon">⚙</div>
+                      <div className="ai-header-copy">
+                        <span className="ai-label">AI Analysis</span>
+                        <span className="ai-sub">
+                          {[recommendationSummary.aircraft, recommendationSummary.aircraft_model || recommendationSummary.model]
+                            .filter(Boolean)
+                            .join(' · ') || 'Aircraft Assessment'}
+                        </span>
                       </div>
+                    </div>
 
-                      {recommendationSummary.work_order.tasks?.length > 0 && (
-                        <ul className="wo-tasks">
-                          {recommendationSummary.work_order.tasks.map((task, i) => (
-                            <li key={i}>{task}</li>
+                    {(recommendationSummary.health_status ||
+                      recommendationSummary.risk_level ||
+                      typeof recommendationSummary.safe_for_next_flight === 'boolean') && (
+                      <div className="status-banner">
+                        {recommendationSummary.health_status ? (
+                          <span className={`status-badge ${getHealthBadgeClass(recommendationSummary.health_status)}`}>
+                            <span className="badge-dot" />
+                            {recommendationSummary.health_status}
+                          </span>
+                        ) : null}
+                        {recommendationSummary.risk_level ? (
+                          <span className={`status-badge ${getRiskBadgeClass(recommendationSummary.risk_level)}`}>
+                            <span className="badge-dot" />
+                            {recommendationSummary.risk_level} RISK
+                          </span>
+                        ) : null}
+                        {typeof recommendationSummary.safe_for_next_flight === 'boolean' ? (
+                          <span className={`status-badge ${recommendationSummary.safe_for_next_flight ? 'ok' : 'critical'}`}>
+                            <span className="badge-dot" />
+                            {recommendationSummary.safe_for_next_flight ? 'SAFE FOR FLIGHT' : 'GROUND AIRCRAFT'}
+                          </span>
+                        ) : null}
+                      </div>
+                    )}
+
+                    {recommendationSummary.overall_summary && (
+                      <div className="overall-summary">
+                        <p>{extractText(recommendationSummary.overall_summary)}</p>
+                      </div>
+                    )}
+
+                    {flightDecisionBanner && (
+                      <div className={`flight-decision ${flightDecisionBanner.canFlyNow ? 'is-fly' : 'is-ground'}`}>
+                        <div className="decision-header">
+                          <div className={`decision-icon ${flightDecisionBanner.canFlyNow ? 'fly' : 'ground'}`}>
+                            {flightDecisionBanner.canFlyNow ? '✓' : '✕'}
+                          </div>
+                          <div>
+                            <div className="decision-title">{flightDecisionBanner.title}</div>
+                            {flightDecisionBanner.subtitle ? (
+                              <div className="decision-subtitle">{flightDecisionBanner.subtitle}</div>
+                            ) : null}
+                          </div>
+                        </div>
+                        <div className="decision-statement">{flightDecisionBanner.statement}</div>
+                        {flightDecisionBanner.rationale ? (
+                          <div className="decision-rationale">
+                            <strong>Rationale:</strong> {flightDecisionBanner.rationale}
+                          </div>
+                        ) : null}
+                      </div>
+                    )}
+
+                    {Array.isArray(recommendationSummary.threshold_violations) &&
+                      recommendationSummary.threshold_violations.length > 0 && (
+                        <div className="violations-section">
+                          <h4>Threshold Violations</h4>
+                          {recommendationSummary.threshold_violations.map((v, i) => {
+                            const observed = extractText(v.observed_value ?? v.recorded_value ?? v.value);
+                            const threshold = extractText(
+                              v.manual_threshold ?? v.critical_band ?? v.warning_band ?? v.normal_band ?? v.threshold ?? v.limit
+                            );
+                            const severity = extractText(v.severity ?? v.status);
+                            const explanation = extractText(v.explanation ?? v.detail ?? v.message);
+                            return (
+                              <div className="violation-card" key={i}>
+                                <div className="violation-header">
+                                  <span className="violation-param">{(v.parameter || 'Parameter').replace(/_/g, ' ')}</span>
+                                  {severity ? <span className="violation-severity">{severity}</span> : null}
+                                </div>
+                                {(observed || threshold) && (
+                                  <div className="violation-values">
+                                    {observed ? (
+                                      <div className="violation-val">
+                                        <label>Observed</label>
+                                        <span className="val-danger">{observed}</span>
+                                      </div>
+                                    ) : null}
+                                    {threshold ? (
+                                      <div className="violation-val">
+                                        <label>Threshold</label>
+                                        <span>{threshold}</span>
+                                      </div>
+                                    ) : null}
+                                  </div>
+                                )}
+                                {explanation ? <div className="violation-explanation">{explanation}</div> : null}
+                                {v.manual_reference ? <span className="manual-ref">Manual Ref: {v.manual_reference}</span> : null}
+                              </div>
+                            );
+                          })}
+                        </div>
+                      )}
+
+                    {recommendationSummary.root_cause && (
+                      <div className="root-cause-card">
+                        <h4>Root Cause Analysis</h4>
+                        {typeof recommendationSummary.root_cause === 'string' ? (
+                          <div className="cause-title">{recommendationSummary.root_cause}</div>
+                        ) : (
+                          <>
+                            <div className="cause-title">
+                              {extractText(recommendationSummary.root_cause.most_likely_cause || recommendationSummary.root_cause)}
+                            </div>
+                            {Array.isArray(recommendationSummary.root_cause.supporting_evidence) &&
+                              recommendationSummary.root_cause.supporting_evidence.length > 0 && (
+                                <ul className="evidence-list">
+                                  {recommendationSummary.root_cause.supporting_evidence.map((e, i) => (
+                                    <li key={i}>{extractText(e)}</li>
+                                  ))}
+                                </ul>
+                              )}
+                            {recommendationSummary.root_cause.manual_reference ? (
+                              <span className="manual-ref">Manual Ref: {recommendationSummary.root_cause.manual_reference}</span>
+                            ) : null}
+                          </>
+                        )}
+                      </div>
+                    )}
+
+                    {Array.isArray(recommendationSummary.maintenance_actions) &&
+                      recommendationSummary.maintenance_actions.length > 0 && (
+                        <div className="actions-list">
+                          <h4>Maintenance Actions</h4>
+                          {recommendationSummary.maintenance_actions.map((action, i) => {
+                            const isObj = action && typeof action === 'object';
+                            const priority = isObj && action.priority != null ? `P${action.priority}` : `${i + 1}`;
+                            const actionText = isObj ? extractText(action.action || action.task || action) : extractText(action);
+                            const actionReason = isObj ? extractText(action.reason || action.detail) : '';
+                            return (
+                              <div className="action-item" key={i}>
+                                <div className="action-priority">{priority}</div>
+                                <div className="action-content">
+                                  <div className="action-text">{actionText}</div>
+                                  {actionReason ? <div className="action-reason">{actionReason}</div> : null}
+                                  {isObj && action.manual_reference ? (
+                                    <span className="manual-ref">Manual Ref: {action.manual_reference}</span>
+                                  ) : null}
+                                </div>
+                              </div>
+                            );
+                          })}
+                        </div>
+                      )}
+
+                    {Array.isArray(recommendationSummary.inspection_checklist) &&
+                      recommendationSummary.inspection_checklist.length > 0 && (
+                        <div className="checklist-section">
+                          <h4>Inspection Checklist</h4>
+                          {recommendationSummary.inspection_checklist.map((item, i) => {
+                            const isObj = item && typeof item === 'object';
+                            const step = isObj && item.step != null ? item.step : i + 1;
+                            const title = isObj ? extractText(item.inspection_item || item.item || item) : extractText(item);
+                            const criteria = isObj ? extractText(item.acceptance_criteria || item.criteria) : '';
+                            return (
+                              <div className="checklist-item" key={i}>
+                                <div className="checklist-step">{step}</div>
+                                <div className="checklist-content">
+                                  <div className="check-title">{title}</div>
+                                  {criteria ? <div className="check-criteria">✓ {criteria}</div> : null}
+                                  {isObj && item.manual_reference ? (
+                                    <span className="manual-ref">Manual Ref: {item.manual_reference}</span>
+                                  ) : null}
+                                </div>
+                              </div>
+                            );
+                          })}
+                        </div>
+                      )}
+
+                    <div className="info-row">
+                      <div className="info-card">
+                        <span className="info-label">AI Confidence</span>
+                        <span className="info-value confidence-value">{confidenceInfo.display}</span>
+                        <div className="confidence-bar-track">
+                          <div className="confidence-bar-fill" style={{ width: `${confidenceInfo.pct}%` }} />
+                        </div>
+                        {confidenceInfo.rationale ? <span className="info-sub">{confidenceInfo.rationale}</span> : null}
+                      </div>
+                      <div className="info-card">
+                        <span className="info-label">Work Order Type</span>
+                        <span className="info-value workorder-value">
+                          {recommendationSummary.work_order?.work_order_type ||
+                            recommendationSummary.work_order?.Inspection_Type ||
+                            'N/A'}
+                        </span>
+                        <span className="info-sub">
+                          {recommendationSummary.work_order?.priority
+                            ? `Priority: ${recommendationSummary.work_order.priority}`
+                            : recommendationSummary.work_order?.Maintenance_Code || ''}
+                        </span>
+                        <span className="info-sub">
+                          {recommendationSummary.work_order?.estimated_maintenance_category || ''}
+                        </span>
+                      </div>
+                    </div>
+
+                    {recommendationSummary.work_order && typeof recommendationSummary.work_order === 'object' && (
+                      <div className="work-order-card">
+                        <h4>
+                          Work Order
+                          {recommendationSummary.work_order.title || recommendationSummary.work_order.Inspection_Type
+                            ? ` — ${recommendationSummary.work_order.title || recommendationSummary.work_order.Inspection_Type}`
+                            : ''}
+                        </h4>
+                        <div className="wo-meta">
+                          <div className="wo-meta-item">
+                            <label>Aircraft</label>
+                            <span>
+                              {recommendationSummary.work_order.aircraft_id || recommendationSummary.aircraft || 'N/A'}
+                            </span>
+                          </div>
+                          <div className="wo-meta-item">
+                            <label>Category / Code</label>
+                            <span>
+                              {recommendationSummary.work_order.estimated_maintenance_category ||
+                                recommendationSummary.work_order.Maintenance_Code ||
+                                'N/A'}
+                            </span>
+                          </div>
+                        </div>
+
+                        {Array.isArray(recommendationSummary.work_order.tasks) &&
+                          recommendationSummary.work_order.tasks.length > 0 && (
+                            <ul className="wo-tasks">
+                              {recommendationSummary.work_order.tasks.map((task, i) => (
+                                <li key={i}>{extractText(task)}</li>
+                              ))}
+                            </ul>
+                          )}
+
+                        {(recommendationSummary.work_order.required_parts_or_tools ||
+                          recommendationSummary.work_order.Required_Sign_Offs)?.length > 0 && (
+                          <div className="wo-parts">
+                            {(
+                              recommendationSummary.work_order.required_parts_or_tools ||
+                              recommendationSummary.work_order.Required_Sign_Offs
+                            ).map((part, i) => (
+                              <span className="wo-part-tag" key={i}>{extractText(part)}</span>
+                            ))}
+                          </div>
+                        )}
+                      </div>
+                    )}
+
+                    {confidenceInfo.missing.length > 0 && (
+                      <div className="missing-info-box">
+                        <h4>Missing Information</h4>
+                        <ul>
+                          {confidenceInfo.missing.map((info, i) => (
+                            <li key={i}>{extractText(info)}</li>
                           ))}
                         </ul>
-                      )}
-
-                      {recommendationSummary.work_order.required_parts_or_tools?.length > 0 && (
-                        <div className="wo-parts">
-                          {recommendationSummary.work_order.required_parts_or_tools.map((part, i) => (
-                            <span className="wo-part-tag" key={i}>{part}</span>
-                          ))}
-                        </div>
-                      )}
-                    </div>
-                  )}
-
-                  {/* Missing Information */}
-                  {recommendationSummary.confidence?.missing_information?.length > 0 && (
-                    <div className="summary-box" style={{ borderColor: 'rgba(251, 191, 36, 0.15)' }}>
-                      <h4 style={{ color: 'var(--amber)' }}>⚡ Missing Information</h4>
-                      <ul style={{ listStyle: 'none', padding: 0, margin: '4px 0 0' }}>
-                        {recommendationSummary.confidence.missing_information.map((info, i) => (
-                          <li key={i} style={{ fontSize: '0.82rem', color: 'var(--text-muted)', padding: '3px 0', paddingLeft: '14px', position: 'relative' }}>
-                            <span style={{ position: 'absolute', left: 0, color: 'var(--amber)' }}>·</span>
-                            {info}
-                          </li>
-                        ))}
-                      </ul>
-                    </div>
-                  )}
-                </div>
-              ) : (
-                <p className="empty-state">
-                  <span className="empty-state-icon">🧠</span>
-                  Generate the AI recommendation to view the intelligent maintenance decision board.
-                </p>
-              )}
-            </PanelCard>
-          </div>
-        </main>
-      </div>
+                      </div>
+                    )}
+                  </div>
+                ) : (
+                  <div className="empty-state">
+                    <span className="empty-state-icon">🧠</span>
+                    <p>Generate the AI recommendation to view the intelligent maintenance decision board.</p>
+                  </div>
+                )}
+              </PanelCard>
+            </div>
+          </main>
+        </div>
+      )}
     </div>
   );
 }
