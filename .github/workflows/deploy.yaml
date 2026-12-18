@@ -34,6 +34,7 @@ jobs:
       - name: Build Backend Image
         run: |
           docker build \
+            -f ./backend/dockerfile \
             -t maintenance-backend \
             ./backend
 
@@ -48,6 +49,7 @@ jobs:
       - name: Build Frontend Image
         run: |
           docker build \
+            -f ./frontend/dockerfile \
             -t maintenance-frontend \
             ./frontend
 
@@ -84,6 +86,7 @@ jobs:
       - name: Deploy to Amazon EKS
         run: |
           kubectl apply -f kubernetes/
+          kubectl rollout restart deployment/maintenance-backend deployment/maintenance-frontend
 
       - name: Wait for Backend
         run: |
